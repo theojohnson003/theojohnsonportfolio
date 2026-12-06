@@ -16,7 +16,7 @@
   var UNPLAYED = '#5a5a5a';       // waveform bars still to play
   var EQ_STEP = 5;                // header equaliser: distance between bars in px
   var EQ_BAR = 2;                 // header equaliser: bar width in px
-  var EQ_HEIGHT = 14;             // header equaliser: how far bars hang below the header line
+  var EQ_HEIGHT = 28;            // header equaliser: how far bars hang below the header line
 
   // ---------- STATE ----------
   var root = null;
@@ -287,13 +287,23 @@
     try { drawEq(); } catch (err) { /* the header equaliser is decoration only */ }
   }
 
+  function shuffle(a) {
+    for (var i = a.length - 1; i > 0; i--) {
+      var j = Math.floor(Math.random() * (i + 1));
+      var t = a[i]; a[i] = a[j]; a[j] = t;
+    }
+    return a;
+  }
+
   // ---------- INFINITE GALLERY ----------
   // The photos are laid out three times over: copies, the originals, copies. When the reader
   // scrolls into a copy, the view jumps by one full set, so it never runs out in either direction.
   function setupLoop(el) {
     var track = el.querySelector('.cw-loop-track');
     if (!track) return null;
-    var originals = Array.prototype.slice.call(track.children);
+    // Shuffle the photos on every page load, so the order changes each visit
+    var originals = shuffle(Array.prototype.slice.call(track.children));
+    originals.forEach(function (x) { track.appendChild(x); });
     var n = originals.length;
     var loop = { el: el, track: track, n: n, setW: 0, step: 0, inited: false };
     if (n < 2) {
@@ -344,6 +354,92 @@
     return loop;
   }
 
+  // ---------- PDF SCORES: pdf.js loaded on first view, one page at a time ----------
+  var PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js';
+  var PDFJS_WORKER = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+  var pdfLib = null;
+  var pdfs = [];
+
+  function loadPdfLib() {
+    if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+    if (pdfLib) return pdfLib;
+    pdfLib = new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = PDFJS;
+      s.onload = function () {
+        if (!window.pdfjsLib) { reject(new Error('pdf.js missing')); return; }
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
+        resolve(window.pdfjsLib);
+      };
+      s.onerror = function () { reject(new Error('pdf.js failed to load')); };
+      document.head.appendChild(s);
+    });
+    return pdfLib;
+  }
+
+  function setupPdf(el) {
+    var canvas = el.querySelector('canvas');
+    var stage = el.querySelector('.cw-pdf-stage');
+    var prev = el.querySelector('.cw-pdf-prev');
+    var next = el.querySelector('.cw-pdf-next');
+    var count = el.querySelector('.cw-pdf-count');
+    if (!canvas || !stage) return null;
+    var state = { el: el, canvas: canvas, stage: stage, src: el.getAttribute('data-src'),
+                  doc: null, page: 1, total: 0, busy: false, failed: false };
+
+    function update() {
+      if (count) count.textContent = state.total ? state.page + ' / ' + state.total : '';
+      if (prev) prev.disabled = state.page <= 1;
+      if (next) next.disabled = state.page >= state.total;
+    }
+    function render() {
+      if (!state.doc) return;
+      state.doc.getPage(state.page).then(function (pg) {
+        var dpr = window.devicePixelRatio || 1;
+        var w = stage.clientWidth || 600;
+        var base = pg.getViewport({ scale: 1 });
+        var vp = pg.getViewport({ scale: (w * dpr) / base.width });
+        canvas.width = Math.round(vp.width);
+        canvas.height = Math.round(vp.height);
+        canvas.style.width = w + 'px';
+        canvas.style.height = 'auto';
+        return pg.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+      }).catch(function () { /* keep the last page on screen */ });
+      update();
+    }
+    function fail() {
+      state.failed = true;
+      stage.innerHTML = '';
+      var a = document.createElement('a');
+      a.href = state.src; a.target = '_blank'; a.rel = 'noopener';
+      a.className = 'cw-link'; a.textContent = 'Open the score (PDF)';
+      stage.appendChild(a);
+      el.classList.add('is-fallback');
+    }
+    function go(delta) {
+      var p = state.page + delta;
+      if (p < 1 || p > state.total) return;
+      state.page = p;
+      render();
+    }
+    if (prev) prev.addEventListener('click', function () { go(-1); });
+    if (next) next.addEventListener('click', function () { go(1); });
+    state.open = function () {
+      if (state.doc || state.busy || state.failed) return;
+      state.busy = true;
+      loadPdfLib()
+        .then(function (lib) { return lib.getDocument({ url: state.src }).promise; })
+        .then(function (doc) {
+          state.doc = doc; state.total = doc.numPages; state.page = 1; state.busy = false;
+          render();
+        })
+        .catch(function () { state.busy = false; fail(); });
+    };
+    state.render = render;
+    update();
+    return state;
+  }
+
   // ---------- FILTER: films by role ----------
   function setupFilters() {
     root.querySelectorAll('.cw-filters').forEach(function (bar) {
@@ -366,6 +462,23 @@
     });
   }
 
+  // ---------- IMAGE ERRORS: retry once, then fall back ----------
+  // A photo that fails to load (slow connection, cache hiccup) gets one retry before the placeholder.
+  function onImgError(e) {
+    var im = e.target;
+    if (!im || im.tagName !== 'IMG') return;
+    if (im.hasAttribute('data-hide')) { im.remove(); return; }
+    if (!im.dataset.retry) {
+      im.dataset.retry = '1';
+      setTimeout(function () {
+        var base = (im.getAttribute('src') || '').split('?')[0];
+        im.src = base + '?r=' + Date.now();
+      }, 1000);
+      return;
+    }
+    if (im.dataset.ph && im.getAttribute('src') !== im.dataset.ph) im.src = im.dataset.ph;
+  }
+
   // ---------- ROUTING: one view at a time, driven by the URL hash ----------
   function headerHeight() {
     var h = root.querySelector('.cw-header');
@@ -385,6 +498,9 @@
     });
     loops.forEach(function (loop) {
       if (loop && target.contains(loop.el)) loop.reset();
+    });
+    pdfs.forEach(function (p) {
+      if (p && target.contains(p.el)) p.open();
     });
     return target;
   }
@@ -439,6 +555,10 @@
     root.querySelectorAll('.cw-loop').forEach(function (el) {
       try { loops.push(setupLoop(el)); } catch (err) { if (window.console) console.error('Gallery setup failed:', err); }
     });
+    root.querySelectorAll('.cw-pdf').forEach(function (el) {
+      try { var p = setupPdf(el); if (p) pdfs.push(p); } catch (err) { if (window.console) console.error('Score setup failed:', err); }
+    });
+    root.addEventListener('error', onImgError, true);
     try { setupFilters(); } catch (err) { if (window.console) console.error('Filter setup failed:', err); }
     try { setupEq(); } catch (err) { if (window.console) console.error('Equaliser setup failed:', err); }
 
@@ -449,6 +569,7 @@
     window.addEventListener('resize', function () {
       sizeEq();
       loops.forEach(function (loop) { if (loop) loop.reset(); });
+      pdfs.forEach(function (p) { if (p && p.doc) p.render(); });
     });
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitSub);
 
